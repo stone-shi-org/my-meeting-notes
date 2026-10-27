@@ -750,22 +750,28 @@ class TestDiarizeStageChunkingDecision:
 
         monkeypatch.setattr("app.services.diarize.diarize_file", fake_diarize_file)
 
+        monkeypatch.setenv("MMN_PYANNOTE_AI_MODEL", "precision-3")
+        reset_settings_cache()
+        ctx0 = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
+        precision3_id = await pipeline_mod._diarize_stage(ctx0, 1, force=True)
+
         monkeypatch.setenv("MMN_PYANNOTE_AI_MODEL", "precision-2")
         reset_settings_cache()
         ctx1 = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
-        precision_id = await pipeline_mod._diarize_stage(ctx1, 1, force=True)
+        precision_id = await pipeline_mod._diarize_stage(ctx1, 1, force=False)
 
         monkeypatch.setenv("MMN_PYANNOTE_AI_MODEL", "community-1")
         reset_settings_cache()
         ctx2 = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
         community_id = await pipeline_mod._diarize_stage(ctx2, 1, force=False)
 
-        assert community_id != precision_id
+        assert len({precision3_id, precision_id, community_id}) == 3
 
         with get_conn(initialised_db) as c:
             models = {
                 r["id"]: r["model"]
                 for r in c.execute("SELECT id, model FROM diarizations WHERE meeting_id = 1")
             }
+        assert models[precision3_id] == "pyannote_ai:precision-3+parakeet-tdt-0.6b-v3"
         assert models[precision_id] == "pyannote_ai:precision-2+parakeet-tdt-0.6b-v3"
         assert models[community_id] == "pyannote_ai:community-1+parakeet-tdt-0.6b-v3"

@@ -47,12 +47,13 @@ BASE_URL = "https://api.pyannote.ai/v1"
 # job that has no progress endpoint of its own, so it stays coarser.
 POLL_INTERVAL_SEC = 5.0
 
-# The two `model` values pyannote.ai's own /diarize accepts. "precision-2"
-# is their default when the field is omitted; "community-1" is the lighter,
-# self-hostable model already covered by the "live_stt"/local backend via
-# diarize_only, offered here too since choosing it against the *cloud* API
-# still means "no self-hosted service to run", unlike running it locally.
-DIARIZE_MODELS = ("precision-2", "community-1")
+# The three `model` values pyannote.ai's own /diarize accepts. "precision-2"
+# is their default when the field is omitted; "precision-3" is their newer
+# precision model; "community-1" is the lighter, self-hostable model already
+# covered by the "live_stt"/local backend via diarize_only, offered here too
+# since choosing it against the *cloud* API still means "no self-hosted
+# service to run", unlike running it locally.
+DIARIZE_MODELS = ("precision-3", "precision-2", "community-1")
 
 # The two `transcriptionConfig.model` values pyannote.ai's own STT
 # orchestration accepts. "parakeet-tdt-0.6b-v3" (Nvidia) is their default

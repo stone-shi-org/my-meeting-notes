@@ -907,6 +907,7 @@ export function DiarizationSettingsPage() {
               key: 'pyannote_ai_model',
               label: 'Diarization model',
               options: [
+                { value: 'precision-3', label: 'precision-3' },
                 { value: 'precision-2', label: 'precision-2 (pyannote.ai default)' },
                 { value: 'community-1', label: 'community-1' },
               ],

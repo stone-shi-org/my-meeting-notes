@@ -162,6 +162,52 @@ class TestDiarizeSyncCloud:
         assert body["model"] == "precision-2"
         assert body["transcriptionConfig"] == {"model": "parakeet-tdt-0.6b-v3"}
 
+    @pytest.mark.parametrize("transcribe_model", pyannote_cloud.TRANSCRIBE_MODELS)
+    @respx.mock
+    def test_precision_3_submits_diarization_with_transcription_enabled(
+        self, wav, transcribe_model
+    ):
+        """precision-3 is supported alongside both pyannote.ai STT models
+        (parakeet-tdt-0.6b-v3 and faster-whisper-large-v3-turbo) with
+        transcription: true returning turnLevelTranscription."""
+        assert "precision-3" in pyannote_cloud.DIARIZE_MODELS
+
+        respx.post(MEDIA_URL).mock(return_value=httpx.Response(200, json={"url": PRESIGNED_URL}))
+        respx.put(PRESIGNED_URL).mock(return_value=httpx.Response(200))
+        diarize_route = respx.post(DIARIZE_URL).mock(
+            return_value=httpx.Response(200, json={"jobId": "job-p3", "status": "created"})
+        )
+        respx.get(jobs_url("job-p3")).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "status": "succeeded",
+                    "output": {
+                        "turnLevelTranscription": [
+                            {"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00", "text": "precision three"},
+                        ]
+                    },
+                },
+            )
+        )
+
+        payload, _ = pyannote_cloud.diarize_sync_cloud(
+            wav,
+            api_key="pyk-test",
+            timeout=30,
+            model="precision-3",
+            transcribe_model=transcribe_model,
+        )
+
+        import json
+
+        body = json.loads(diarize_route.calls[0].request.content)
+        assert body["model"] == "precision-3"
+        assert body["transcription"] is True
+        assert body["transcriptionConfig"] == {"model": transcribe_model}
+        assert len(payload["segments"]) == 1
+        assert payload["segments"][0]["text"] == "precision three"
+
     @respx.mock
     def test_polls_again_when_the_job_is_still_running(self, wav, monkeypatch):
         monkeypatch.setattr(pyannote_cloud, "POLL_INTERVAL_SEC", 0)

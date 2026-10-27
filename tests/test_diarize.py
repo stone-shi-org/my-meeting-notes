@@ -312,6 +312,38 @@ class TestDiarizeFileBackendDispatch:
         assert elapsed_ms == 5
 
     @pytest.mark.asyncio
+    async def test_pyannote_ai_backend_forwards_precision_3_model_from_settings(
+        self, conn, initialised_db, monkeypatch, wav
+    ):
+        for key, value, is_secret in (
+            ("diarization_backend", "pyannote_ai", 0),
+            ("pyannote_ai_api_key", "pyk-configured", 1),
+            ("pyannote_ai_model", "precision-3", 0),
+            ("pyannote_ai_transcribe_model", "faster-whisper-large-v3-turbo", 0),
+        ):
+            conn.execute(
+                "INSERT INTO app_settings (key, value, value_type, is_secret, updated_at) "
+                "VALUES (?, ?, 'str', ?, ?)",
+                (key, value, is_secret, utcnow()),
+            )
+        conn.commit()
+
+        seen = {}
+
+        def fake_diarize_sync_cloud(path, *, api_key, timeout, model, transcribe_model):
+            seen["model"] = model
+            seen["transcribe_model"] = transcribe_model
+            return {"segments": [], "speakers": [], "num_speakers": 0}, 3
+
+        monkeypatch.setattr(pyannote_cloud_svc, "diarize_sync_cloud", fake_diarize_sync_cloud)
+
+        ctx = _diarize_ctx(conn, initialised_db)
+        await diarize_svc.diarize_file(ctx, wav, model="irrelevant")
+
+        assert seen["model"] == "precision-3"
+        assert seen["transcribe_model"] == "faster-whisper-large-v3-turbo"
+
+    @pytest.mark.asyncio
     async def test_default_backend_still_calls_diarize_sync(self, conn, initialised_db, monkeypatch, wav):
         """No diarization_backend row at all (an existing deployment that
         predates this setting) must keep working exactly as before."""

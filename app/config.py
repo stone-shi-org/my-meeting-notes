@@ -43,10 +43,11 @@ RUNTIME_KEYS: dict[str, tuple[str, bool]] = {
     # hosted endpoint (see services/pyannote_cloud.BASE_URL), unlike the
     # self-hosted backend above which can be pointed at any deployment.
     "pyannote_ai_api_key": ("str", True),
-    # The `model` field on POST /diarize -- pyannote.ai's own two choices,
-    # not a free-text field/dropdown like diarization_model above, since
-    # there is no /v1/models catalog to populate one from. "precision-2" is
-    # pyannote.ai's own default when this is omitted.
+    # The `model` field on POST /diarize -- pyannote.ai's own three choices
+    # ("precision-3", "precision-2", "community-1"), not a free-text field/
+    # dropdown like diarization_model above, since there is no /v1/models
+    # catalog to populate one from. "precision-2" is pyannote.ai's own
+    # default when this is omitted.
     "pyannote_ai_model": ("str", False),
     # The `transcriptionConfig.model` field, sent alongside `transcription:
     # true` -- which STT model pyannote.ai runs to produce the words, not
