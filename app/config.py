@@ -37,7 +37,17 @@ RUNTIME_KEYS: dict[str, tuple[str, bool]] = {
     "diarization_url": ("str", False),
     "diarization_model": ("str", False),
     "diarization_api_key": ("str", True),
+    # Bounds the whole diarization call, retries included. For live-stt's
+    # Nemotron-3.5-Transcribe backend (LS-19) set it to about 3600: a job can
+    # sit in live-stt's own queue for up to 30 min behind live calls before
+    # processing even starts.
     "diarization_timeout_sec": ("int", False),
+    # How many times a 503 *with* Retry-After is retried (diarize.diarize_sync)
+    # -- live-stt's queue timeout or a crashed sidecar. 0 disables retrying.
+    "diarization_503_max_retries": ("int", False),
+    # Only drives the synthesised progress bar. About 0.04 for live-stt's
+    # Nemotron-Transcribe backend (measured 27x realtime).
+    "diarize_seconds_per_audio_second": ("float", False),
     # Bearer token for api.pyannote.ai, only read while diarization_backend
     # is "pyannote_ai". No base URL setting -- pyannote.ai has exactly one
     # hosted endpoint (see services/pyannote_cloud.BASE_URL), unlike the
@@ -56,7 +66,11 @@ RUNTIME_KEYS: dict[str, tuple[str, bool]] = {
     "pyannote_ai_transcribe_model": ("str", False),
     # A recording past this length is diarized in pieces instead of one
     # request -- see pipeline._diarize_in_chunks. Unused entirely while
-    # diarize_only is on (see below).
+    # diarize_only is on (see below). For live-stt's Nemotron-Transcribe
+    # backend set the threshold to 9000 or more and the size to about 7200:
+    # live-stt windows long recordings itself *and matches speakers across its
+    # windows*, which this app's own chunking (fresh speaker ids per piece)
+    # would pre-empt. The defaults stay where vibevoice-cpp-asr needs them.
     "diarize_chunk_threshold_sec": ("float", False),
     "diarize_chunk_size_sec": ("float", False),
     # See Settings.diarize_only's comment. transcribe_* mirrors
@@ -293,14 +307,16 @@ class Settings(BaseSettings):
     diarization_url: str = "http://diarization.internal.example:4012/v1/audio/diarization"
     diarization_model: str = "vibevoice-cpp-asr"
     diarization_api_key: str = ""
-    diarization_timeout_sec: int = 1800
+    diarization_timeout_sec: int = 1800  # ~3600 for live-stt Nemotron-Transcribe
+    diarization_503_max_retries: int = 3
     pyannote_ai_api_key: str = ""
     pyannote_ai_model: str = "precision-2"
     pyannote_ai_transcribe_model: str = "parakeet-tdt-0.6b-v3"
     diarize_fake: bool = False
     diarize_fake_delay_sec: float = 2.0
     # Wall-clock seconds of processing per second of audio; used to synthesise a
-    # progress bar for a service that reports none. Calibrated from a 22.5 min sample.
+    # progress bar for a service that reports none. Calibrated from a 22.5 min sample
+    # on vibevoice; about 0.04 for live-stt Nemotron-Transcribe (27x realtime).
     diarize_seconds_per_audio_second: float = 0.3
     # A recording longer than this is diarized in pieces instead of one request
     # (see pipeline._diarize_in_chunks). vibevoice-cpp-asr has an internal
@@ -311,6 +327,7 @@ class Settings(BaseSettings):
     # limit sooner than a quiet one of the same length, so this stays a
     # deliberate margin below the observed ~57/~59 min boundary rather than
     # right up against it.
+    # live-stt Nemotron-Transcribe: >= 9000 / ~7200 (see RUNTIME_KEYS).
     diarize_chunk_threshold_sec: float = 3000.0  # 50 min
     diarize_chunk_size_sec: float = 1500.0  # 25 min
     # "Diarization only": the configured diarization service above only ever

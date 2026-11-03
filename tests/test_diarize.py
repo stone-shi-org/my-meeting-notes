@@ -354,7 +354,7 @@ class TestDiarizeFileBackendDispatch:
             cloud_called = True
             return {"segments": [], "speakers": [], "num_speakers": 0}, 0
 
-        def fake_diarize_sync(path, *, url, model, api_key, timeout, expect_text=True):
+        def fake_diarize_sync(path, *, url, model, api_key, timeout, expect_text=True, **kw):
             return {"segments": [], "speakers": [], "num_speakers": 0}, 7
 
         monkeypatch.setattr(pyannote_cloud_svc, "diarize_sync_cloud", fake_diarize_sync_cloud)
@@ -541,3 +541,234 @@ class TestMigrateLiveCaptionBackendSettings:
         diarize_svc.migrate_live_caption_backend_settings(initialised_db)
 
         assert self._row(initialised_db, "live_caption_live_stt_url")["value"] == "already-set:9999"
+
+
+# --------------------------------------------------------------------------- #
+# MMN-22: live-stt's Nemotron-3.5-Transcribe diarization backend (LS-19)
+# --------------------------------------------------------------------------- #
+
+NEMOTRON_TRANSCRIBE = "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
+
+
+def _retry_call(wav, *, max_retries=3, timeout=600, sleeps=None, retries=None):
+    return diarize_svc.diarize_sync(
+        wav,
+        url=URL,
+        model=NEMOTRON_TRANSCRIBE,
+        api_key=None,
+        timeout=timeout,
+        max_retries=max_retries,
+        on_retry=(lambda a, w: retries.append((a, w))) if retries is not None else None,
+        sleep=(lambda s: sleeps.append(s)) if sleeps is not None else (lambda s: None),
+    )
+
+
+def _busy(retry_after="30"):
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    return httpx.Response(503, headers=headers, json={"error": {"message": "nemotron queue busy"}})
+
+
+class TestIsLiveSttModelExact:
+    def test_the_http_diarization_model_is_not_a_streaming_model(self):
+        assert diarize_svc.is_live_stt_model(NEMOTRON_TRANSCRIBE) is False
+
+    def test_the_streaming_models_live_captions_drives_still_are(self):
+        for key in diarize_svc.LIVE_STT_MODELS:
+            assert diarize_svc.is_live_stt_model(key) is True
+
+    def test_no_substring_matching(self):
+        assert diarize_svc.is_live_stt_model("some-nemotron-thing") is False
+        assert diarize_svc.is_live_stt_model("") is False
+
+    @respx.mock
+    def test_connection_for_the_new_key_checks_the_http_endpoint(self, monkeypatch):
+        grpc_called = False
+
+        def fake_grpc(*a, **kw):
+            nonlocal grpc_called
+            grpc_called = True
+            return {"ok": True}
+
+        monkeypatch.setattr(diarize_svc, "test_live_stt_connection", fake_grpc)
+        route = respx.get("http://diarizer.test/v1/models").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": NEMOTRON_TRANSCRIBE}]})
+        )
+        result = diarize_svc.test_connection(URL, NEMOTRON_TRANSCRIBE, live_stt_url="lstt:4030")
+
+        assert grpc_called is False
+        assert route.called
+        assert result["ok"] is True
+        assert result["model_found"] is True
+
+
+class TestParseRetryAfter:
+    def test_delta_seconds(self):
+        assert diarize_svc.parse_retry_after("120") == 120.0
+        assert diarize_svc.parse_retry_after(" 30 ") == 30.0
+
+    def test_http_date(self):
+        from email.utils import formatdate
+
+        now = 1_800_000_000.0
+        assert diarize_svc.parse_retry_after(formatdate(now + 45, usegmt=True), now=now) == 45.0
+
+    def test_absent_or_garbage(self):
+        assert diarize_svc.parse_retry_after(None) is None
+        assert diarize_svc.parse_retry_after("") is None
+        assert diarize_svc.parse_retry_after("soon") is None
+
+
+class TestRetryOn503:
+    @respx.mock
+    def test_retries_after_retry_after_and_succeeds(self, wav, sample_diarization):
+        route = respx.post(URL).mock(side_effect=[_busy("30"), _busy("45"), httpx.Response(200, json=sample_diarization)])
+        sleeps, retries = [], []
+
+        payload, _ = _retry_call(wav, sleeps=sleeps, retries=retries)
+
+        assert route.call_count == 3
+        assert sleeps == [30.0, 45.0]
+        assert retries == [(1, 30.0), (2, 45.0)]
+        assert payload["segments"]
+
+    @respx.mock
+    def test_each_wait_is_capped(self, wav, sample_diarization):
+        respx.post(URL).mock(side_effect=[_busy("900"), httpx.Response(200, json=sample_diarization)])
+        sleeps = []
+        _retry_call(wav, sleeps=sleeps, timeout=3600)
+        assert sleeps == [diarize_svc.RETRY_AFTER_CAP_SEC]
+
+    @respx.mock
+    def test_gives_up_after_max_retries_with_a_clear_message(self, wav):
+        route = respx.post(URL).mock(return_value=_busy("5"))
+        sleeps = []
+        with pytest.raises(DiarizationError, match=r"still busy \(503\) after 3 retries.*nemotron queue busy"):
+            _retry_call(wav, max_retries=3, sleeps=sleeps)
+        assert route.call_count == 4
+        assert sleeps == [5.0, 5.0, 5.0]
+
+    @respx.mock
+    def test_zero_retries_keeps_the_old_behaviour(self, wav):
+        route = respx.post(URL).mock(return_value=_busy("5"))
+        with pytest.raises(DiarizationError, match="returned 503"):
+            _retry_call(wav, max_retries=0)
+        assert route.call_count == 1
+
+    @respx.mock
+    def test_503_without_retry_after_is_not_retried(self, wav):
+        # live-stt: "not deployable on this box" -- retrying cannot help.
+        route = respx.post(URL).mock(return_value=_busy(None))
+        with pytest.raises(DiarizationError, match="returned 503"):
+            _retry_call(wav)
+        assert route.call_count == 1
+
+    @pytest.mark.parametrize("status", [400, 401, 404, 500, 502, 504])
+    @respx.mock
+    def test_other_statuses_fail_on_the_first_response(self, wav, status):
+        route = respx.post(URL).mock(
+            return_value=httpx.Response(status, headers={"Retry-After": "5"}, text="nope")
+        )
+        with pytest.raises(DiarizationError, match=f"returned {status}"):
+            _retry_call(wav)
+        assert route.call_count == 1
+
+    @respx.mock
+    def test_a_wait_that_would_pass_the_timeout_is_not_started(self, wav):
+        route = respx.post(URL).mock(return_value=_busy("120"))
+        sleeps = []
+        with pytest.raises(DiarizationError, match="would pass the 60s diarization timeout"):
+            _retry_call(wav, timeout=60, sleeps=sleeps)
+        assert route.call_count == 1
+        assert sleeps == []
+
+    @respx.mock
+    def test_each_attempt_only_gets_the_time_left(self, wav, sample_diarization, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(diarize_svc.time, "monotonic", lambda: clock[0])
+        route = respx.post(URL).mock(side_effect=[_busy("100"), httpx.Response(200, json=sample_diarization)])
+
+        def sleep(s):
+            clock[0] += s
+
+        diarize_svc.diarize_sync(
+            wav, url=URL, model=NEMOTRON_TRANSCRIBE, api_key=None, timeout=600,
+            max_retries=3, sleep=sleep,
+        )
+        timeouts = [c.request.extensions["timeout"]["read"] for c in route.calls]
+        assert timeouts == [600.0, 500.0]
+
+    @pytest.mark.asyncio
+    async def test_diarize_file_reports_each_retry_as_a_job_event(
+        self, conn, initialised_db, monkeypatch, wav
+    ):
+        seen = {}
+
+        def fake_diarize_sync(path, *, max_retries, on_retry, **kw):
+            seen["max_retries"] = max_retries
+            on_retry(1, 30.0)
+            return {"segments": [{"text": "hi"}], "speakers": [], "num_speakers": 1}, 5
+
+        monkeypatch.setattr(diarize_svc, "diarize_sync", fake_diarize_sync)
+        ctx = _diarize_ctx(conn, initialised_db)
+        await diarize_svc.diarize_file(ctx, wav, model=NEMOTRON_TRANSCRIBE)
+
+        assert seen["max_retries"] == 3
+        rows = conn.execute(
+            "SELECT stage, level, message FROM job_events WHERE job_id = ?", (ctx.job_id,)
+        ).fetchall()
+        busy = [r for r in rows if "busy" in r["message"]]
+        assert len(busy) == 1
+        assert busy[0]["message"].startswith("Diarization service busy, retrying in 30 s")
+        assert busy[0]["stage"] == "diarizing"
+        assert busy[0]["level"] == "warn"
+
+    @pytest.mark.asyncio
+    async def test_max_retries_is_a_runtime_setting(self, conn, initialised_db, monkeypatch, wav):
+        seen = {}
+
+        def fake_diarize_sync(path, *, max_retries, **kw):
+            seen["max_retries"] = max_retries
+            return {"segments": [{"text": "hi"}], "speakers": [], "num_speakers": 1}, 5
+
+        monkeypatch.setattr(diarize_svc, "diarize_sync", fake_diarize_sync)
+        ctx = _diarize_ctx(conn, initialised_db)
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('diarization_503_max_retries', '0', ?)",
+            (utcnow(),),
+        )
+        conn.commit()
+        await diarize_svc.diarize_file(ctx, wav, model=NEMOTRON_TRANSCRIBE)
+        assert seen["max_retries"] == 0
+
+
+# live-stt's own wording (live_stt/nemotron_seams.seam_warnings, LS-19).
+SEAM_WARNING = (
+    "speaker matching at the seam around 4800s (windows 1->2, overlap 4650-4950s) rests on "
+    "only 42 matched words (threshold 100); speaker labels after this point may be split "
+    "into new speakers or swapped"
+)
+
+
+class TestWarningEvents:
+    def test_a_seam_warning_names_the_clock_time_and_merge_speakers(self):
+        assert diarize_svc.warning_events({"warnings": [SEAM_WARNING]}) == [
+            "Speakers around 01:20:00 may be split; check Merge speakers "
+            "(speaker matching there rests on only 42 matched words)"
+        ]
+
+    def test_other_warnings_are_passed_through(self):
+        msg = "detected speaker count (8) is at this model's labelling maximum (8)"
+        assert diarize_svc.warning_events({"warnings": [msg, {"message": "x"}]}) == [
+            f"Diarization warning: {msg}",
+            "Diarization warning: x",
+        ]
+
+    def test_absent_empty_or_malformed(self):
+        assert diarize_svc.warning_events({}) == []
+        assert diarize_svc.warning_events({"warnings": []}) == []
+        assert diarize_svc.warning_events({"warnings": "nope"}) == []
+        assert diarize_svc.warning_events({"warnings": ["", "  "]}) == []
+
+    def test_shift_seam_warning(self):
+        assert "seam around 6300s" in diarize_svc.shift_seam_warning(SEAM_WARNING, 1500.0)
+        assert diarize_svc.shift_seam_warning(SEAM_WARNING, 0.0) == SEAM_WARNING

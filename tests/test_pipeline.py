@@ -775,3 +775,84 @@ class TestDiarizeStageChunkingDecision:
         assert models[precision3_id] == "pyannote_ai:precision-3+parakeet-tdt-0.6b-v3"
         assert models[precision_id] == "pyannote_ai:precision-2+parakeet-tdt-0.6b-v3"
         assert models[community_id] == "pyannote_ai:community-1+parakeet-tdt-0.6b-v3"
+
+
+# --------------------------------------------------------------------------- #
+# MMN-22: advisory `warnings` from live-stt's Nemotron-Transcribe backend
+# --------------------------------------------------------------------------- #
+
+SEAM_WARNING = (
+    "speaker matching at the seam around 4800s (windows 1->2, overlap 4650-4950s) rests on "
+    "only 42 matched words (threshold 100); speaker labels after this point may be split "
+    "into new speakers or swapped"
+)
+
+
+class TestDiarizationWarnings:
+    @pytest.mark.asyncio
+    async def test_warnings_become_job_events_and_the_transcript_still_saves(
+        self, seeded, initialised_db, monkeypatch
+    ):
+        import json as _json
+
+        monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
+        from app.config import reset_settings_cache
+        reset_settings_cache()
+        _meeting(seeded, audio_path="/tmp/does-not-need-to-exist.wav", duration_sec=200.0)
+
+        async def fake_diarize_file(ctx, path, *, model, duration_sec=None, progress_window=(0.0, 1.0)):
+            return {"segments": [{"id": 0, "speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "hi"}],
+                    "speakers": [{"id": "SPEAKER_00"}], "num_speakers": 1,
+                    "warnings": [SEAM_WARNING]}, 0
+
+        monkeypatch.setattr("app.services.diarize.diarize_file", fake_diarize_file)
+        ctx = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
+        diar_id = await pipeline_mod._diarize_stage(ctx, 1, force=True)
+
+        assert diar_id is not None
+        events = seeded.execute(
+            "SELECT stage, level, message FROM job_events WHERE job_id = ? AND level = 'warn'",
+            (ctx.job_id,),
+        ).fetchall()
+        assert [(e["stage"], e["message"]) for e in events] == [(
+            "diarizing",
+            "Speakers around 01:20:00 may be split; check Merge speakers "
+            "(speaker matching there rests on only 42 matched words)",
+        )]
+        raw = seeded.execute("SELECT raw_json FROM diarizations WHERE id = ?", (diar_id,)).fetchone()
+        assert _json.loads(raw["raw_json"])["warnings"] == [SEAM_WARNING]
+
+    @pytest.mark.asyncio
+    async def test_no_warnings_no_warn_events(self, seeded, initialised_db, monkeypatch):
+        monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
+        from app.config import reset_settings_cache
+        reset_settings_cache()
+        _meeting(seeded, audio_path="/tmp/does-not-need-to-exist.wav", duration_sec=200.0)
+
+        async def fake_diarize_file(ctx, path, *, model, duration_sec=None, progress_window=(0.0, 1.0)):
+            return {"segments": [{"id": 0, "speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "hi"}],
+                    "speakers": [{"id": "SPEAKER_00"}], "num_speakers": 1}, 0
+
+        monkeypatch.setattr("app.services.diarize.diarize_file", fake_diarize_file)
+        ctx = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
+        await pipeline_mod._diarize_stage(ctx, 1, force=True)
+
+        assert seeded.execute(
+            "SELECT COUNT(*) FROM job_events WHERE job_id = ? AND level = 'warn'", (ctx.job_id,)
+        ).fetchone()[0] == 0
+
+    def test_stitching_keeps_chunk_warnings_on_the_full_recording_clock(self):
+        chunk0 = _chunk_payload(speaker_ids=["SPEAKER_00"], text_prefix="a")
+        chunk1 = _chunk_payload(speaker_ids=["SPEAKER_00"], text_prefix="b")
+        chunk1["warnings"] = [SEAM_WARNING]
+
+        merged = pipeline_mod._stitch_chunk_payloads([(chunk0, 0.0), (chunk1, 1200.0)])
+
+        assert len(merged["warnings"]) == 1
+        assert merged["warnings"][0].startswith("part 2: ")
+        assert "seam around 6000s" in merged["warnings"][0]
+
+    def test_stitching_without_warnings_adds_no_key(self):
+        chunk0 = _chunk_payload(speaker_ids=["SPEAKER_00"], text_prefix="a")
+        merged = pipeline_mod._stitch_chunk_payloads([(chunk0, 0.0)])
+        assert "warnings" not in merged

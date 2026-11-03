@@ -927,6 +927,29 @@ under `"pyannote_ai:{model}+{transcribe_model}"` (not `chosen_model`, which only
 the local backend) so switching backends, or either of pyannote.ai's own two model choices, never
 makes a stale run from before the switch look reusable.
 
+**live-stt's Nemotron-3.5-Transcribe (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, LS-19) is a
+plain `"live_stt"`-backend model, not a new backend** — same multipart contract, text included, so it
+is settings only (`diarize_only` off). Four things around it (MMN-22):
+- **`is_live_stt_model` is an exact match on `LIVE_STT_MODELS`.** It used to match any name
+  *containing* `nemotron`, which sent the Diarization panel's Test button for this HTTP model to
+  Live Captions' gRPC `GetServerInfo` check. Only the test button ever read it.
+- **A 503 *with* `Retry-After` is retried** (`diarization_503_max_retries`, default 3, each wait
+  capped at `RETRY_AFTER_CAP_SEC` = 120 s, each retry a `warn` job event via `on_retry` — called from
+  the worker thread, which is fine because `ctx.event` opens its own connection). live-stt sends it
+  for its 30-min queue timeout (120 s) and a crashed sidecar (30 s). A 503 *without* the header is
+  live-stt saying "not deployable here", so it fails at once like every other status.
+  `diarization_timeout_sec` bounds the whole loop: each attempt gets only the time left, and a wait
+  that would not leave a second for the next attempt is not started.
+- **Top-level `warnings` are advisory job events, never failures**, emitted in `_diarize_stage` for
+  every path. live-stt's entries are *strings*; a low-vote seam ("seam around 4800s … only 42
+  matched words") becomes "Speakers around 01:20:00 may be split; check Merge speakers", anything
+  else is shown verbatim. The list stays in `raw_json` like the rest of the payload;
+  `_stitch_chunk_payloads` keeps chunk warnings with the seam time moved onto the full clock.
+- **It windows long recordings itself and matches speakers across windows**, so this app's own
+  chunking must stay out of its way: threshold ≥ 9000, size ~7200, timeout ~3600,
+  `diarize_seconds_per_audio_second` ~0.04 (now runtime-editable). Defaults are unchanged — vibevoice
+  still needs 3000/1500.
+
 ## Conventions
 
 - Timestamps: ISO-8601 UTC `TEXT` via `db.utcnow()`. Never `datetime.now()` bare.

@@ -261,6 +261,14 @@ async def _diarize_stage(
                 duration_sec=duration,
             )
 
+        # Advisory, never a failure: live-stt's Nemotron-Transcribe backend
+        # (LS-19) flags low-confidence speaker seams in long recordings here.
+        # The list itself stays in raw_json with the rest of the payload.
+        from app.services.diarize import warning_events
+
+        for message in warning_events(payload):
+            ctx.event(message, stage="diarizing", level="warn")
+
         diar_id = await asyncio.to_thread(
             _persist_diarization,
             ctx,
@@ -300,13 +308,22 @@ def _stitch_chunk_payloads(payloads_with_offsets: list[tuple[dict, float]]) -> d
     reconciling them afterward is the same "merge speakers" move already
     used for a same-chunk over-split, just possibly needed once more.
     """
+    from app.services.diarize import shift_seam_warning
+
     merged_segments: list[dict] = []
     merged_speakers: list[dict] = []
+    merged_warnings: list = []
     seen_speaker_ids: set[str] = set()
     next_id = 0
 
     for i, (payload, offset) in enumerate(payloads_with_offsets):
         prefix = f"c{i}:"
+        for w in payload.get("warnings") or []:
+            # Kept, with any seam time moved onto the full recording's clock,
+            # so _diarize_stage can surface it like an unchunked warning.
+            merged_warnings.append(
+                f"part {i + 1}: {shift_seam_warning(w, offset)}" if isinstance(w, str) else w
+            )
         for seg in payload.get("segments") or []:
             new_seg = dict(seg)
             new_seg["id"] = next_id
@@ -322,7 +339,7 @@ def _stitch_chunk_payloads(payloads_with_offsets: list[tuple[dict, float]]) -> d
                 seen_speaker_ids.add(new_sp["id"])
                 merged_speakers.append(new_sp)
 
-    return {
+    stitched = {
         "task": "diarize",
         "num_speakers": len(merged_speakers),
         "segments": merged_segments,
@@ -341,6 +358,9 @@ def _stitch_chunk_payloads(payloads_with_offsets: list[tuple[dict, float]]) -> d
         "chunk_count": len(payloads_with_offsets),
         "chunk_boundaries": [offset for _, offset in payloads_with_offsets],
     }
+    if merged_warnings:
+        stitched["warnings"] = merged_warnings
+    return stitched
 
 
 async def _diarize_in_chunks(

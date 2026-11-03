@@ -956,7 +956,27 @@ export function DiarizationSettingsPage() {
                 key: 'diarization_timeout_sec',
                 label: 'Timeout (seconds)',
                 type: 'number',
-                hint: 'A 20-minute recording can take several minutes.',
+                hint:
+                  'A 20-minute recording can take several minutes. Covers retries too. ' +
+                  'For live-stt Nemotron-Transcribe use about 3600: jobs can queue there for up ' +
+                  'to 30 minutes behind live calls.',
+              },
+              {
+                key: 'diarization_503_max_retries',
+                label: 'Retries when busy (503)',
+                type: 'number',
+                hint:
+                  'A 503 that carries Retry-After (live-stt\'s job queue, or a crashed sidecar) is ' +
+                  'retried this many times, each wait capped at 120 s. 0 turns retrying off.',
+              },
+              {
+                key: 'diarize_seconds_per_audio_second',
+                label: 'Processing seconds per audio second',
+                type: 'number',
+                step: '0.01',
+                hint:
+                  'Only drives the progress bar. 0.3 suits vibevoice; about 0.04 for live-stt ' +
+                  'Nemotron-Transcribe (27x realtime).',
               },
               {
                 key: 'diarize_chunk_threshold_sec',
@@ -965,7 +985,9 @@ export function DiarizationSettingsPage() {
                 hint:
                   'A recording past this length is split and diarized in pieces so one request ' +
                   'never risks the model\'s own output budget (see meeting 24: a real ~59 minute ' +
-                  'recording that overran it). 3000 = 50 minutes.',
+                  'recording that overran it). 3000 = 50 minutes. For live-stt Nemotron-Transcribe ' +
+                  'use 9000 or more: it windows long recordings itself and matches speakers across ' +
+                  'windows, which chunking here (fresh speaker ids per piece) would pre-empt.',
                 disabled: diarizeOnly,
                 disabledHint:
                   'Unused while "Diarization only" is on -- that path handles any length in one request.',
@@ -974,7 +996,9 @@ export function DiarizationSettingsPage() {
                 key: 'diarize_chunk_size_sec',
                 label: 'Chunk size (seconds)',
                 type: 'number',
-                hint: 'How long each piece is once chunking kicks in. 1500 = 25 minutes.',
+                hint:
+                  'How long each piece is once chunking kicks in. 1500 = 25 minutes; about 7200 ' +
+                  'for live-stt Nemotron-Transcribe.',
                 disabled: diarizeOnly,
                 disabledHint: 'Unused while "Diarization only" is on.',
               },

@@ -17,11 +17,13 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import httpx
 
-from app.config import effective, get_settings
+from app.config import effective
 from app.db import get_conn, utcnow
 from app.errors import DiarizationError, DiarizationUnreachableError
 from app.logging_config import get_logger
@@ -123,6 +125,39 @@ def realtime_url(diarization_url: str) -> str:
     return base + "/v1/realtime"
 
 
+# live-stt's Nemotron-Transcribe backend (LS-19) queues jobs behind live
+# calls and can preempt them, so a 503 *with* Retry-After is a normal,
+# retryable outcome: the job outwaited live-stt's own queue timeout (it sends
+# 120 s), or its sidecar crashed and the next request gets a fresh one (30 s).
+# A 503 *without* Retry-After is that service saying "not deployable here"
+# (no GPU, missing model files) -- retrying cannot help, so it fails at once
+# like every other status. Each wait is capped so a misbehaving proxy cannot
+# park a job for an hour on one header.
+RETRY_AFTER_CAP_SEC = 120.0
+
+
+def parse_retry_after(value: str | None, *, now: float | None = None) -> float | None:
+    """Seconds to wait from a ``Retry-After`` header, or None when absent or
+    unparseable. RFC 9110 allows delta-seconds or an HTTP-date."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    current = time.time() if now is None else now
+    return max(0.0, when.timestamp() - current)
+
+
 def diarize_sync(
     path: Path,
     *,
@@ -131,8 +166,18 @@ def diarize_sync(
     api_key: str | None,
     timeout: int,
     expect_text: bool = True,
+    max_retries: int = 0,
+    on_retry: Callable[[int, float], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[dict, int]:
     """Blocking POST. Returns ``(payload, elapsed_ms)``.
+
+    A 503 carrying ``Retry-After`` is retried up to ``max_retries`` times
+    (see RETRY_AFTER_CAP_SEC). ``timeout`` bounds the *whole* call, retries
+    and waits included -- each attempt only gets what is left of it, and a
+    wait that would not leave room for another attempt is not started.
+    ``on_retry(attempt, wait_sec)`` is called before each wait, from this
+    (worker) thread; the pipeline turns it into a job event.
 
     ``expect_text=False`` is "Diarization only" mode: a pyannote-style
     backend that only ever produces speaker turns, with an empty "text" on
@@ -145,27 +190,58 @@ def diarize_sync(
     two apart.
     """
     started = time.monotonic()
-    try:
-        with path.open("rb") as fh:
-            files = {"file": (path.name, fh, "audio/wav")}
-            response = httpx.post(
-                url,
-                files=files,
-                data=build_form(model),
-                headers=_headers(api_key),
-                timeout=timeout,
+    deadline = started + timeout
+    retries = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        try:
+            with path.open("rb") as fh:
+                files = {"file": (path.name, fh, "audio/wav")}
+                response = httpx.post(
+                    url,
+                    files=files,
+                    data=build_form(model),
+                    headers=_headers(api_key),
+                    timeout=max(remaining, 1.0),
+                )
+        except httpx.ConnectError as exc:
+            raise DiarizationUnreachableError(
+                f"Could not reach the diarization service at {url}"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise DiarizationError(
+                f"Diarization timed out after {timeout}s. Increase "
+                f"MMN_DIARIZATION_TIMEOUT_SEC for very long recordings."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise DiarizationError(f"Diarization request failed: {exc}") from exc
+
+        if response.status_code != 503:
+            break
+        wait = parse_retry_after(response.headers.get("Retry-After"))
+        if wait is None:
+            # No Retry-After: the service says retrying will not help.
+            break
+        wait = min(wait, RETRY_AFTER_CAP_SEC)
+        if retries >= max_retries:
+            if retries:
+                raise DiarizationError(
+                    f"Diarization service still busy (503) after {retries} "
+                    f"{'retry' if retries == 1 else 'retries'}: {response.text[:400]}"
+                )
+            break
+        # Leave at least a second for the next attempt itself, or waiting
+        # only converts a clear 503 into a vaguer timeout.
+        if time.monotonic() + wait + 1.0 >= deadline:
+            raise DiarizationError(
+                f"Diarization service busy (503) and the next retry in {wait:.0f}s "
+                f"would pass the {timeout}s diarization timeout: {response.text[:400]}"
             )
-    except httpx.ConnectError as exc:
-        raise DiarizationUnreachableError(
-            f"Could not reach the diarization service at {url}"
-        ) from exc
-    except httpx.TimeoutException as exc:
-        raise DiarizationError(
-            f"Diarization timed out after {timeout}s. Increase "
-            f"MMN_DIARIZATION_TIMEOUT_SEC for very long recordings."
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise DiarizationError(f"Diarization request failed: {exc}") from exc
+        retries += 1
+        log.warning("diarization service busy (503), retry %d in %.0fs", retries, wait)
+        if on_retry is not None:
+            on_retry(retries, wait)
+        sleep(wait)
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
@@ -241,12 +317,13 @@ async def diarize_file(
     submit + poll flow, not a multipart POST, so the two paths only share
     this function's progress/heartbeat plumbing and return shape.
     """
-    settings = get_settings()
     with get_conn(ctx.db_path) as conn:
         backend = effective(conn, "diarization_backend")
         url = effective(conn, "diarization_url")
         api_key = effective(conn, "diarization_api_key")
         timeout = effective(conn, "diarization_timeout_sec")
+        max_retries = effective(conn, "diarization_503_max_retries")
+        seconds_per_audio_second = effective(conn, "diarize_seconds_per_audio_second")
         pyannote_api_key = effective(conn, "pyannote_ai_api_key")
         pyannote_model = effective(conn, "pyannote_ai_model")
         pyannote_transcribe_model = effective(conn, "pyannote_ai_transcribe_model")
@@ -255,7 +332,7 @@ async def diarize_file(
 
     expected = None
     if duration_sec:
-        expected = duration_sec * settings.diarize_seconds_per_audio_second
+        expected = duration_sec * seconds_per_audio_second
         ctx.event(
             f"Estimated {expected / 60:.1f} min of processing for "
             f"{duration_sec / 60:.1f} min of audio",
@@ -301,6 +378,13 @@ async def diarize_file(
                 api_key=api_key or None,
                 timeout=timeout,
                 expect_text=expect_text,
+                max_retries=max(0, int(max_retries or 0)),
+                on_retry=lambda attempt, wait: ctx.event(
+                    f"Diarization service busy, retrying in {wait:.0f} s "
+                    f"(retry {attempt} of {max_retries})",
+                    stage="diarizing",
+                    level="warn",
+                ),
             )
     finally:
         stop.set()
@@ -323,12 +407,76 @@ LIVE_STT_MODELS = {
 
 
 def is_live_stt_model(model: str) -> bool:
-    if not model:
-        return False
-    if model in LIVE_STT_MODELS:
-        return True
-    m_lower = model.lower()
-    return "realtime_eou" in m_lower or "nemotron" in m_lower or "live-stt" in m_lower or "livestt" in m_lower
+    """True only for the streaming models Live Captions drives over gRPC.
+
+    Exact match, deliberately: this used to match any name *containing*
+    "nemotron"/"realtime_eou"/"live-stt", which sent the Diarization panel's
+    Test button for live-stt's own HTTP diarization model
+    nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B (LS-19) to the gRPC
+    GetServerInfo check instead of the endpoint that model is served on.
+    """
+    return bool(model) and model in LIVE_STT_MODELS
+
+
+# live-stt (LS-19) wording: "speaker matching at the seam around 4500s
+# (windows 1->2, overlap ...) rests on only 42 matched words (threshold 100);
+# ...". Parsed rather than relied on: anything that doesn't match is shown
+# verbatim, so a wording change degrades to a less friendly message, never
+# to a lost one.
+_SEAM_AT_RE = re.compile(r"seam around (\d+(?:\.\d+)?)s")
+_SEAM_VOTES_RE = re.compile(r"only (\d+) matched words")
+
+
+def format_clock(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+def _warning_text(entry) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        for key in ("message", "detail", "text"):
+            if isinstance(entry.get(key), str) and entry[key].strip():
+                return entry[key].strip()
+    return str(entry).strip()
+
+
+def warning_events(payload: dict) -> list[str]:
+    """Job-event wording for a diarization payload's top-level ``warnings``
+    list (advisory; never a failure). A low-confidence speaker seam becomes
+    "Speakers around 01:20:00 may be split; check Merge speakers"; anything
+    else is passed through as the service worded it."""
+    warnings = payload.get("warnings") if isinstance(payload, dict) else None
+    if not isinstance(warnings, list):
+        return []
+    out = []
+    for entry in warnings:
+        text = _warning_text(entry)
+        if not text:
+            continue
+        at = _SEAM_AT_RE.search(text)
+        if at:
+            msg = (
+                f"Speakers around {format_clock(float(at.group(1)))} may be split; "
+                "check Merge speakers"
+            )
+            votes = _SEAM_VOTES_RE.search(text)
+            if votes:
+                msg += f" (speaker matching there rests on only {votes.group(1)} matched words)"
+            out.append(msg)
+        else:
+            out.append(f"Diarization warning: {text}")
+    return out
+
+
+def shift_seam_warning(text: str, offset_sec: float) -> str:
+    """Move a chunk-local "seam around Ns" onto the full recording's clock."""
+    if not offset_sec:
+        return text
+    return _SEAM_AT_RE.sub(
+        lambda m: f"seam around {float(m.group(1)) + offset_sec:.0f}s", text
+    )
 
 
 def test_live_stt_connection(target_url: str, model: str, timeout: int = 15) -> dict:

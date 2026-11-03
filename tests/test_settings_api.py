@@ -24,6 +24,7 @@ def test_settings_list_every_runtime_key(user_client):
         "transcribe_timeout_sec", "diarize_chunk_threshold_sec", "diarize_chunk_size_sec",
         "embedding_enabled", "embedding_base_url", "embedding_api_key", "embedding_model",
         "embedding_timeout_sec", "embedding_min_score",
+        "diarization_503_max_retries", "diarize_seconds_per_audio_second",
     ):
         assert key in body
 
