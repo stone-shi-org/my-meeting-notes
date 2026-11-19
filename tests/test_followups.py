@@ -730,3 +730,22 @@ class TestScheduler:
         assert captured_start is not None
         # Should be anchored relative to 30 days ago (past meeting), not just now - 7 days (28 - 7 = 21 days ago)
         assert captured_start <= datetime.now(timezone.utc) - timedelta(days=25)
+
+
+def test_watch_context_marks_the_sweep_as_a_follow_up_pass(admin_client):
+    from app.services import followups as followups_svc
+
+    with get_conn() as conn:
+        now = "2026-07-01T00:00:00+00:00"
+        owner = conn.execute("SELECT id FROM users LIMIT 1").fetchone()[0]
+        tid = conn.execute(
+            "INSERT INTO threads (owner_id, title, created_at, updated_at) VALUES (?, 'T', ?, ?)",
+            (owner, now, now),
+        ).lastrowid
+        # Both branches: no meeting yet, and anchored on a meeting.
+        assert followups_svc.watch_context(conn, tid, ["a"])["purpose"] == "follow_up_sweep"
+        conn.execute(
+            "INSERT INTO meetings (thread_id, owner_id, title, created_at, updated_at) "
+            "VALUES (?, ?, 'M', ?, ?)", (tid, owner, now, now),
+        )
+        assert followups_svc.watch_context(conn, tid, ["a"])["purpose"] == "follow_up_sweep"

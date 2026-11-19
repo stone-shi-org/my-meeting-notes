@@ -1168,3 +1168,91 @@ class TestRankPayloadDirection:
         assert candidates[0]["to"] == "priya@acme.com"
         # Unknown stays unknown.
         assert candidates[1]["direction"] is None
+
+
+class TestEmailRecencySort:
+    """The cap in gather_candidates keeps the newest N, so the order must be real."""
+
+    def test_rfc2822_and_iso_dates_interleave_by_instant(self):
+        mails = [
+            {"message_id": "gmail-old", "date": "Mon, 16 Nov 2026 23:11:42 +0000"},
+            {"message_id": "iso-new", "date": "2026-11-18T23:53:20.625000+00:00"},
+            {"message_id": "gmail-new", "date": "Wed, 18 Nov 2026 23:26:50 +0000"},
+            {"message_id": "iso-old", "date": "2026-11-14T16:50:08+00:00"},
+        ]
+        mails.sort(key=m._email_recency, reverse=True)
+        assert [x["message_id"] for x in mails] == [
+            "iso-new", "gmail-new", "gmail-old", "iso-old",
+        ]
+
+    def test_utc_offsets_are_compared_as_instants_not_text(self):
+        # 17:48 -08:00 is 01:48 UTC the next day, i.e. *after* 00:28 UTC.
+        mails = [
+            {"message_id": "utc", "date": "2026-11-17T00:28:51+00:00"},
+            {"message_id": "pst", "date": "2026-11-16T17:48:39-08:00"},
+        ]
+        mails.sort(key=m._email_recency, reverse=True)
+        assert [x["message_id"] for x in mails] == ["pst", "utc"]
+
+    def test_undated_sorts_last(self):
+        mails = [{"message_id": "none"}, {"message_id": "bad", "date": "??"},
+                 {"message_id": "ok", "date": "2026-01-01T00:00:00+00:00"}]
+        mails.sort(key=m._email_recency, reverse=True)
+        assert mails[0]["message_id"] == "ok"
+
+
+class TestFlagContinuations:
+    ATTACHED = [{
+        "message_id": "google:5:abc", "rfc_message_id": "<root@x>",
+        "conversation_id": "google:5:thread-1", "in_reply_to": None, "references_json": None,
+    }]
+
+    def _flag(self, **candidate):
+        mails = [{"message_id": "new", **candidate}]
+        m._flag_continuations(mails, self.ATTACHED)
+        return mails[0]["continues_thread"]
+
+    def test_same_provider_conversation(self):
+        assert self._flag(conversation_id="google:5:thread-1") is True
+
+    def test_conversation_ids_are_not_compared_across_mailboxes(self):
+        assert self._flag(conversation_id="google:6:thread-1") is False
+
+    def test_reply_to_an_attached_message(self):
+        assert self._flag(in_reply_to="<ROOT@x>") is True
+
+    def test_reference_list_names_an_attached_message(self):
+        assert self._flag(references=("other@x", "root@x")) is True
+
+    def test_candidate_is_the_ancestor_of_an_attached_reply(self):
+        attached = [{"message_id": "a", "rfc_message_id": "<reply@x>", "conversation_id": None,
+                     "in_reply_to": "<parent@x>", "references_json": None}]
+        mails = [{"message_id": "n", "rfc_message_id": "<parent@x>"}]
+        m._flag_continuations(mails, attached)
+        assert mails[0]["continues_thread"] is True
+
+    def test_unrelated_and_headerless_candidates_are_false(self):
+        assert self._flag(subject="Delivered 3 items") is False
+        # A missing header must not match a missing header.
+        mails = [{"message_id": "n"}]
+        m._flag_continuations(mails, [{"message_id": "a", "rfc_message_id": None,
+                                       "conversation_id": None, "in_reply_to": None,
+                                       "references_json": None}])
+        assert mails[0]["continues_thread"] is False
+
+    def test_the_ranker_is_told(self):
+        payload = m.build_rank_payload({}, [], [{"message_id": "x", "continues_thread": True},
+                                                {"message_id": "y"}])
+        flags = [c["continues_attached_conversation"] for c in payload["email_candidates"]]
+        assert flags == [True, None]
+
+
+class TestFollowUpPrompt:
+    def test_prompt_v3_carries_the_follow_up_rules(self):
+        from app.services import prompts as prompts_svc
+
+        prompt = prompts_svc.load("match_rank_prompt")
+        assert prompt.version == "3"
+        system, _ = prompt.render({"payload": "{}"})
+        assert "follow_up_sweep" in system
+        assert "continues_attached_conversation" in system

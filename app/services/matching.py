@@ -192,13 +192,12 @@ async def gather_candidates(
                 (thread_id,),
             )
         }
-        attached_msgs = {
-            r["message_id"]
-            for r in conn.execute(
-                "SELECT message_id FROM thread_emails WHERE thread_id = ?",
-                (thread_id,),
-            )
-        }
+        attached_email_rows = conn.execute(
+            "SELECT message_id, rfc_message_id, conversation_id, in_reply_to, "
+            "references_json FROM thread_emails WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+        attached_msgs = {r["message_id"] for r in attached_email_rows}
 
     if not calendar_sources and not email_sources:
         raise NoIntegrationsError(
@@ -255,6 +254,7 @@ async def gather_candidates(
 
     events = dedupe_events(events, attached_uids)
     emails = _dedupe_emails(emails, attached_msgs)
+    _flag_continuations(emails, attached_email_rows)
 
     # Nearest-in-time first, so the cap keeps what is most likely to matter.
     # Uses the calendar window specifically, since it may be wider than email's.
@@ -270,7 +270,7 @@ async def gather_candidates(
             return float("inf")
 
     events.sort(key=event_distance)
-    emails.sort(key=lambda m: m.get("date") or "", reverse=True)
+    emails.sort(key=_email_recency, reverse=True)
 
     events = events[:max_candidates]
     emails = emails[:max_candidates]
@@ -379,6 +379,63 @@ def _dedupe_emails(emails: list[dict], attached_msgs: set[str]) -> list[dict]:
     return out
 
 
+def _email_recency(mail: dict) -> float:
+    """Sort key putting the newest email first under ``reverse=True``.
+
+    Sorting on the raw ``date`` text is wrong twice over: Gmail's RFC 2822 form
+    ("Wed, 18 Nov ...") sorts by weekday name and lands above every ISO date
+    from another account, and even two ISO strings with different UTC offsets
+    do not order by lexical comparison. With a cap applied afterwards that is
+    not cosmetic: when one account returns a full page of RFC 2822 dates, every
+    candidate from the other account is cut. Undated rows sort last.
+    """
+    stamp = normalize_timestamp(mail.get("date"))
+    if not stamp:
+        return float("-inf")
+    try:
+        value = datetime.fromisoformat(stamp)
+    except ValueError:
+        return float("-inf")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.timestamp()
+
+
+def _flag_continuations(emails: list[dict], attached_rows) -> None:
+    """Mark candidates that continue a conversation already on the thread.
+
+    Sets ``continues_thread`` on each candidate, in place. Same evidence the
+    chain builder uses -- the provider's conversation id, then the RFC 2822
+    reply graph in either direction -- but read directly rather than via
+    ``build_chains``: this runs per sweep over a bounded candidate list, and a
+    flag, not a grouping, is all the ranker needs. It is evidence for the
+    ranker, not a verdict: a reply to a bulk mail is still a reply to a bulk mail.
+    """
+    # Deferred: email_chains imports normalize_timestamp from this module.
+    from app.services import email_chains
+
+    conversations: set[str] = set()
+    known_ids: set[str] = set()
+    ancestors: set[str] = set()
+    for row in attached_rows:
+        data = dict(row)
+        if data.get("conversation_id"):
+            conversations.add(data["conversation_id"])
+        own = email_chains.normalize_message_id(data.get("rfc_message_id"))
+        if own:
+            known_ids.add(own)
+        ancestors.update(email_chains._ancestors(data))
+
+    for mail in emails:
+        own = email_chains.normalize_message_id(mail.get("rfc_message_id"))
+        mine = set(email_chains._ancestors(mail))
+        mail["continues_thread"] = bool(
+            (mail.get("conversation_id") and mail["conversation_id"] in conversations)
+            or (mine & known_ids)
+            or (own and own in ancestors)
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Ranking
 # --------------------------------------------------------------------------- #
@@ -416,6 +473,10 @@ def build_rank_payload(context: dict, events: list[dict], emails: list[dict]) ->
                 "date": m.get("date"),
                 "snippet": _truncate(m.get("snippet"), SNIPPET_LIMIT),
                 "account": m.get("account"),
+                # True when it replies to, or is replied to by, an email already
+                # attached to this thread. None (not False) where it was never
+                # computed, e.g. candidates replayed from an older match run.
+                "continues_attached_conversation": m.get("continues_thread"),
             }
             for i, m in enumerate(emails)
         ],

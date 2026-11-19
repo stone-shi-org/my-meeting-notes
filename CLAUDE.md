@@ -838,6 +838,22 @@ becomes a request storm.
 uploads in the progress dock, and restart survival — the other reason to use the queue — buys
 nothing for work that is due again in thirty minutes anyway.
 
+**The sweep tells the ranker it is a follow-up pass, and what already belongs.** `watch_context`
+sets `purpose: "follow_up_sweep"`; `match_rank_prompt` (v3) then says time *after* the meeting is not
+evidence against a candidate. Before this, the prompt asked "which of these belong to the recording"
+and scored a reply sent four days after the call 0.45-0.60 against the 0.80 threshold, so a recruiter
+reply sat unattached for two days until a lucky run cleared it. The manual match omits the key and is
+unchanged. `gather_candidates` also sets `continues_thread` on each email (same `conversation_id`, or
+the RFC 2822 reply graph in either direction, against what is already on the thread), passed to the
+ranker as `continues_attached_conversation` — evidence, not a verdict: the ranker still decides, and
+it is told 0.85+ unless the mail is bulk. `null` means "not computed", never `false`.
+
+**Candidates are capped after sorting by *instant*, not by the `date` string.** Gmail's RFC 2822
+dates sort by weekday name and land above every ISO date from another account, and two ISO strings
+with different offsets do not order lexically either. With a full page from one Gmail account the cap
+used to cut every candidate from the other account. `matching._email_recency` parses first; undated
+rows sort last.
+
 **Three independent gates decide whether a thread is swept, and they `AND` together.** The global
 `auto_match_enabled` setting; the thread's own `auto_match_enabled` (`NULL`/`1` = watched, `0` =
 excluded from `jobs/scheduler.due_threads`); and, orthogonally, its `auto_match_calendar_enabled` /

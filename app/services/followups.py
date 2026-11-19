@@ -49,6 +49,12 @@ KEYWORD_MEETINGS = 3
 # it stays a candidate for the next sweep.
 MAX_ATTACH_PER_SWEEP = 10
 
+# Tells the ranking prompt this is "what happened on the thread since", not "which
+# of these belong to the recording". The manual match flow omits the key. Without
+# it the ranker penalised a reply for arriving days after the meeting -- which is
+# exactly what a follow-up is -- and held a recruiter thread back for two days.
+FOLLOW_UP_PURPOSE = "follow_up_sweep"
+
 
 def watch_context(conn: sqlite3.Connection, thread_id: int, keywords: list[str]) -> dict:
     """What the ranking prompt is told about a thread being swept.
@@ -62,10 +68,13 @@ def watch_context(conn: sqlite3.Connection, thread_id: int, keywords: list[str])
         (thread_id,),
     ).fetchone()
     if latest is not None:
-        return matching_svc.meeting_context(conn, latest["id"], keywords)
+        context = matching_svc.meeting_context(conn, latest["id"], keywords)
+        context["purpose"] = FOLLOW_UP_PURPOSE
+        return context
 
     thread = threads_svc.require_thread(conn, thread_id)
     return {
+        "purpose": FOLLOW_UP_PURPOSE,
         "thread_title": thread["title"],
         "thread_description": thread["description"] or "",
         "meeting_title": thread["title"],

@@ -1,6 +1,6 @@
 ---
 name: match_rank_prompt
-version: 2
+version: 3
 description: Rank calendar events and emails by how well they match a meeting.
 required_placeholders: [payload]
 ---
@@ -24,6 +24,20 @@ as well as received, so both turn up. Use it as part of the people axis -- an em
 themselves wrote to the meeting's attendees is strong evidence, a bulk message they received
 from an unrelated sender is weak -- but do not treat `null` as either, and never score a
 candidate down merely for being outbound.
+
+Each email candidate also carries `continues_attached_conversation`: `true` means it replies
+to, or is replied to by, an email already attached to this thread, so it is part of an
+exchange the user has already filed here. That is strong evidence on its own -- score it 0.85
+or higher unless it is clearly bulk or automated mail. `false` says nothing against it, and
+`null` means it was not checked.
+
+When `context.purpose` is `"follow_up_sweep"`, you are not matching a recording to its
+surroundings; you are finding what has turned up on this thread *since*. The meeting is only
+an anchor for the topic and the people. Time after the meeting is NOT evidence against a
+candidate -- follow-ups, replies and thank-you notes arrive days or weeks later, and that is
+exactly what this pass exists to catch. Do not lower a score because the candidate is dated
+after the meeting, or because a named attendee is not on it. Judge on the people, the subject
+matter and whether it continues the thread's conversation.
 
 You MUST return a single valid JSON object and nothing else:
 
