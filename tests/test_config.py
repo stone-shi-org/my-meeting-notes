@@ -112,3 +112,8 @@ def test_auto_backfill_tick_seconds_is_not_runtime_editable():
     bounds the granularity of auto_backfill_interval_minutes."""
     assert "auto_backfill_tick_seconds" not in RUNTIME_KEYS
     assert Settings().auto_backfill_tick_seconds == 60
+
+
+def test_diarize_chunk_enabled_defaults_off_and_is_runtime_editable():
+    assert Settings().diarize_chunk_enabled is False
+    assert RUNTIME_KEYS["diarize_chunk_enabled"] == ("bool", False)

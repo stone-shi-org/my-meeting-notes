@@ -28,9 +28,35 @@ const PYANNOTE_SETTINGS: Record<string, SettingEntry> = {
   diarize_only: { value: false, type: 'bool', is_secret: false, overridden: false },
 };
 
+const SELF_HOSTED_SETTINGS: Record<string, SettingEntry> = {
+  diarization_backend: { value: 'live_stt', type: 'str', is_secret: false, overridden: false },
+  diarization_url: {
+    value: 'http://diarization.test/v1/audio/diarization',
+    type: 'str',
+    is_secret: false,
+    overridden: false,
+  },
+  diarization_api_key: { value: '', type: 'str', is_secret: true, overridden: false },
+  diarization_model: { value: 'vibevoice-cpp-asr', type: 'str', is_secret: false, overridden: false },
+  diarization_timeout_sec: { value: 1800, type: 'int', is_secret: false, overridden: false },
+  diarization_503_max_retries: { value: 3, type: 'int', is_secret: false, overridden: false },
+  diarize_seconds_per_audio_second: { value: 0.3, type: 'float', is_secret: false, overridden: false },
+  diarize_chunk_enabled: { value: false, type: 'bool', is_secret: false, overridden: false },
+  diarize_chunk_threshold_sec: { value: 3000, type: 'float', is_secret: false, overridden: false },
+  diarize_chunk_size_sec: { value: 1500, type: 'float', is_secret: false, overridden: false },
+  diarize_only: { value: false, type: 'bool', is_secret: false, overridden: false },
+  transcribe_url: { value: '', type: 'str', is_secret: false, overridden: false },
+  transcribe_api_key: { value: '', type: 'str', is_secret: true, overridden: false },
+  transcribe_model: { value: '', type: 'str', is_secret: false, overridden: false },
+  transcribe_timeout_sec: { value: 1800, type: 'int', is_secret: false, overridden: false },
+};
+
 function renderPage(settings: Record<string, SettingEntry> = PYANNOTE_SETTINGS) {
   vi.mocked(api.get).mockImplementation((url: string) => {
     if (url === '/settings') return Promise.resolve({ settings });
+    if (url === '/diarization/models' || url === '/transcribe/models') {
+      return Promise.resolve({ models: [], error: null });
+    }
     return Promise.reject(new Error(`unexpected GET ${url}`));
   });
 
@@ -72,5 +98,65 @@ describe('DiarizationSettingsPage - pyannote.ai models', () => {
         values: { pyannote_ai_model: 'precision-3' },
       });
     });
+  });
+});
+
+describe('DiarizationSettingsPage - self-hosted chunking setting', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('defaults chunking to off, disables threshold/size until turned on, and saves the toggle', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.put).mockResolvedValue({});
+
+    renderPage(SELF_HOSTED_SETTINGS);
+
+    const chunkToggle = (await screen.findByLabelText(
+      'Split long recordings into chunks',
+    )) as HTMLSelectElement;
+    const thresholdInput = screen.getByLabelText('Chunk if longer than (seconds)');
+    const sizeInput = screen.getByLabelText('Chunk size (seconds)');
+
+    expect(chunkToggle.value).toBe('false');
+    expect(thresholdInput).toBeDisabled();
+    expect(sizeInput).toBeDisabled();
+    expect(
+      screen.getAllByText('Unused while "Split long recordings into chunks" is off.').length,
+    ).toBe(2);
+
+    await user.selectOptions(chunkToggle, 'true');
+
+    expect(thresholdInput).not.toBeDisabled();
+    expect(sizeInput).not.toBeDisabled();
+
+    await user.clear(thresholdInput);
+    await user.type(thresholdInput, '2400');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() => {
+      expect(api.put).toHaveBeenCalledWith('/settings', {
+        values: {
+          diarize_chunk_enabled: 'true',
+          diarize_chunk_threshold_sec: '2400',
+        },
+      });
+    });
+  });
+
+  it('disables all three chunk settings while Diarization only is enabled', async () => {
+    renderPage({
+      ...SELF_HOSTED_SETTINGS,
+      diarize_only: { value: true, type: 'bool', is_secret: false, overridden: true },
+      diarize_chunk_enabled: { value: true, type: 'bool', is_secret: false, overridden: true },
+    });
+
+    const chunkToggle = await screen.findByLabelText('Split long recordings into chunks');
+    const thresholdInput = screen.getByLabelText('Chunk if longer than (seconds)');
+    const sizeInput = screen.getByLabelText('Chunk size (seconds)');
+
+    expect(chunkToggle).toBeDisabled();
+    expect(thresholdInput).toBeDisabled();
+    expect(sizeInput).toBeDisabled();
   });
 });

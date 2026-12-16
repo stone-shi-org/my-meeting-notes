@@ -884,19 +884,23 @@ diarization is genuinely lost (the service has no job handle) and does re-run; e
 Progress is polled via `GET /api/jobs/{id}/events?after_id=` — works through every proxy. SSE at
 `/stream` is an opt-in upgrade with automatic client-side fallback.
 
-**A recording past `diarize_chunk_threshold_sec` (50 min by default) is diarized in pieces, not one
-request.** vibevoice-cpp-asr has an output-token budget, not a duration one — confirmed on meeting 24,
+**When `diarize_chunk_enabled` is turned on (off by default), a recording past
+`diarize_chunk_threshold_sec` (50 min by default) is diarized in pieces, not one request.**
+vibevoice-cpp-asr has an output-token budget, not a duration one — confirmed on meeting 24,
 a real ~59 minute recording that came back as a single degenerate segment holding a truncated JSON
 dump of its own attempted transcript instead of real turns (`diarize.py`'s
 `looks_like_embedded_turns_dump` now catches that shape and fails the job loudly rather than silently
-storing it). `pipeline._diarize_in_chunks` splits the wav with `audio.split_into_chunks`, diarizes each
-piece, and `_stitch_chunk_payloads` merges the results into one payload shaped like a normal
-diarization response. Each chunk gets fresh `SPEAKER_nn` numbering from the model with no memory of the
-chunk before it, so segment/speaker ids are namespaced by chunk (`c1:SPEAKER_00`) rather than risking a
-silent merge of two different people — reconciling them afterward is the same "merge speakers" move
-already used for a same-chunk over-split. Fake mode (`MMN_DIARIZE_FAKE`) is checked before the duration
-threshold and never chunks: it replaces the whole request-to-a-model step, so there's no real budget to
-overrun, and every existing fake-diarization test keeps exercising the single-call path unchanged.
+storing it). Chunking is opt-in with no automatic model-name heuristics so backends that handle long
+recordings natively are never pre-empted unless the admin turns **Split long recordings into chunks**
+on in Settings → Diarization. `pipeline._diarize_in_chunks` splits the wav with
+`audio.split_into_chunks`, diarizes each piece, and `_stitch_chunk_payloads` merges the results into
+one payload shaped like a normal diarization response. Each chunk gets fresh `SPEAKER_nn` numbering
+from the model with no memory of the chunk before it, so segment/speaker ids are namespaced by chunk
+(`c1:SPEAKER_00`) rather than risking a silent merge of two different people — reconciling them
+afterward is the same "merge speakers" move already used for a same-chunk over-split. Fake mode
+(`MMN_DIARIZE_FAKE`) is checked before the chunking branch and never chunks: it replaces the whole
+request-to-a-model step, so there's no real budget to overrun, and every existing fake-diarization
+test keeps exercising the single-call path unchanged.
 
 **"Diarization only" (`diarize_only`) bypasses chunking entirely, ahead of the duration check above.**
 For a diarization backend that only ever produces speaker turns with empty text by design — confirmed
@@ -913,8 +917,8 @@ meeting 24, 48 of 862 whisper-large-turbo-q8_0 segments had none, and the ones i
 hallucinated text ("Thank you." ×4) during two minutes of real pre-meeting silence pyannote correctly
 saw as nothing. The combined result is stored under a model label of `"{diar_model}+{transcribe_model}"`
 so flipping the toggle on/off never lets a stale run from the other mode look reusable at the
-checkpoint. `diarize_chunk_threshold_sec`/`diarize_chunk_size_sec` are runtime-editable from Settings
-now (previously env-only) — read via `effective()`, not `settings.diarize_chunk_*_sec`, inside
+checkpoint. `diarize_chunk_enabled`/`diarize_chunk_threshold_sec`/`diarize_chunk_size_sec` are
+runtime-editable from Settings — read via `effective()`, not `settings.diarize_chunk_*`, inside
 `_diarize_stage`, or a DB override would be silently ignored.
 
 **`diarization_backend` (`"live_stt"` default | `"pyannote_ai"`) picks the wire protocol, checked in
@@ -961,10 +965,11 @@ is settings only (`diarize_only` off). Four things around it (MMN-22):
   matched words") becomes "Speakers around 01:20:00 may be split; check Merge speakers", anything
   else is shown verbatim. The list stays in `raw_json` like the rest of the payload;
   `_stitch_chunk_payloads` keeps chunk warnings with the seam time moved onto the full clock.
-- **It windows long recordings itself and matches speakers across windows**, so this app's own
-  chunking must stay out of its way: threshold ≥ 9000, size ~7200, timeout ~3600,
-  `diarize_seconds_per_audio_second` ~0.04 (now runtime-editable). Defaults are unchanged — vibevoice
-  still needs 3000/1500.
+- **It windows long recordings itself and matches speakers across windows**, so leave
+  `diarize_chunk_enabled` off (the default) to keep this app's own chunking out of its way; set
+  timeout ~3600 and `diarize_seconds_per_audio_second` ~0.04 (runtime-editable). Turn
+  `diarize_chunk_enabled` on (with 3000/1500) only when using models like vibevoice-cpp-asr that
+  need client-side chunking.
 
 ## Conventions
 

@@ -269,13 +269,14 @@ container can always be traced back to a commit.
   immediately; the job survives navigation, refresh and a container restart.
 - **live-stt's Nemotron-3.5-Transcribe backend** (`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`,
   live-stt LS-19) speaks the same `/v1/audio/diarization` contract, so switching to it is settings
-  only: point `diarization_url` at live-stt, set that model, leave **Diarization only** off. It
-  windows long recordings itself and matches speakers across windows, so raise **Chunk if longer
-  than** to 9000+ (chunk size ~7200) or this app's own chunking pre-empts it. Jobs queue behind
-  live calls: set the timeout to ~3600 s. A `503` with `Retry-After` is retried (**Retries when
-  busy**, default 3) and each retry shows in the job log, as do the service's `warnings` about
-  low-confidence speaker seams ("Speakers around 01:20:00 may be split; check Merge speakers").
-  The progress estimate is ~0.04 processing seconds per audio second.
+  only: point `diarization_url` at live-stt, set that model, leave **Diarization only** off, and
+  leave **Split long recordings into chunks** off (the default) — it windows long recordings itself
+  and matches speakers across windows. (Turn **Split long recordings into chunks** on only for
+  models with a per-request output limit such as `vibevoice-cpp-asr`.) Jobs queue behind live calls:
+  set the timeout to ~3600 s. A `503` with `Retry-After` is retried (**Retries when busy**, default
+  3) and each retry shows in the job log, as do the service's `warnings` about low-confidence
+  speaker seams ("Speakers around 01:20:00 may be split; check Merge speakers"). The progress
+  estimate is ~0.04 processing seconds per audio second.
 - **Audio is served with HTTP Range**, which is what makes the player's seek bar work.
 - `data/` holds the SQLite database and the audio archive. It is bind-mounted, so back it up by
   copying the directory. The container runs as root, so you may need `sudo` to delete it from the host.

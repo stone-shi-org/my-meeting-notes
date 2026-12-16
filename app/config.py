@@ -64,13 +64,14 @@ RUNTIME_KEYS: dict[str, tuple[str, bool]] = {
     # which diarization model above. "parakeet-tdt-0.6b-v3" is pyannote.ai's
     # own default when transcriptionConfig is omitted entirely.
     "pyannote_ai_transcribe_model": ("str", False),
-    # A recording past this length is diarized in pieces instead of one
-    # request -- see pipeline._diarize_in_chunks. Unused entirely while
-    # diarize_only is on (see below). For live-stt's Nemotron-Transcribe
-    # backend set the threshold to 9000 or more and the size to about 7200:
-    # live-stt windows long recordings itself *and matches speakers across its
-    # windows*, which this app's own chunking (fresh speaker ids per piece)
-    # would pre-empt. The defaults stay where vibevoice-cpp-asr needs them.
+    # Opt-in audio splitting/stitching for the self-hosted combined diarizer
+    # (see pipeline._diarize_in_chunks). Off by default so backends that
+    # handle long recordings themselves (e.g. live-stt's Nemotron-Transcribe,
+    # which windows audio and matches speakers across windows) are never
+    # pre-empted by client-side splitting. Turn on for models with an
+    # internal per-request output budget like vibevoice-cpp-asr. Unused while
+    # diarize_only is on or diarization_backend is "pyannote_ai".
+    "diarize_chunk_enabled": ("bool", False),
     "diarize_chunk_threshold_sec": ("float", False),
     "diarize_chunk_size_sec": ("float", False),
     # See Settings.diarize_only's comment. transcribe_* mirrors
@@ -318,16 +319,18 @@ class Settings(BaseSettings):
     # progress bar for a service that reports none. Calibrated from a 22.5 min sample
     # on vibevoice; about 0.04 for live-stt Nemotron-Transcribe (27x realtime).
     diarize_seconds_per_audio_second: float = 0.3
-    # A recording longer than this is diarized in pieces instead of one request
-    # (see pipeline._diarize_in_chunks). vibevoice-cpp-asr has an internal
-    # output budget, not a duration budget -- confirmed on a real ~59 min
-    # recording (meeting 24) that came back as one degenerate segment holding
-    # a truncated JSON dump instead of real turns, while a ~57 min recording
-    # with less to say in it diarized fine. A talkative recording can hit the
-    # limit sooner than a quiet one of the same length, so this stays a
-    # deliberate margin below the observed ~57/~59 min boundary rather than
-    # right up against it.
-    # live-stt Nemotron-Transcribe: >= 9000 / ~7200 (see RUNTIME_KEYS).
+    # Opt-in chunking: when diarize_chunk_enabled is True, a recording longer
+    # than diarize_chunk_threshold_sec is diarized in pieces of
+    # diarize_chunk_size_sec instead of one request (see
+    # pipeline._diarize_in_chunks). Off by default -- no automatic splitting
+    # or model-name heuristics. Turn on for models with an internal output
+    # budget like vibevoice-cpp-asr (confirmed on a real ~59 min recording,
+    # meeting 24, that came back as one degenerate segment holding a truncated
+    # JSON dump instead of real turns, while a ~57 min recording with less to
+    # say in it diarized fine). Leave off for backends like live-stt's
+    # Nemotron-Transcribe that window long recordings and match speakers across
+    # seams themselves.
+    diarize_chunk_enabled: bool = False
     diarize_chunk_threshold_sec: float = 3000.0  # 50 min
     diarize_chunk_size_sec: float = 1500.0  # 25 min
     # "Diarization only": the configured diarization service above only ever

@@ -21,7 +21,8 @@ def test_settings_list_every_runtime_key(user_client):
         "match_max_candidates",
         "web_search_base_url", "web_search_api_key", "web_search_timeout_sec",
         "diarize_only", "transcribe_url", "transcribe_model", "transcribe_api_key",
-        "transcribe_timeout_sec", "diarize_chunk_threshold_sec", "diarize_chunk_size_sec",
+        "transcribe_timeout_sec", "diarize_chunk_enabled", "diarize_chunk_threshold_sec",
+        "diarize_chunk_size_sec",
         "embedding_enabled", "embedding_base_url", "embedding_api_key", "embedding_model",
         "embedding_timeout_sec", "embedding_min_score",
         "diarization_503_max_retries", "diarize_seconds_per_audio_second",
@@ -44,6 +45,20 @@ def test_chunk_settings_round_trip_as_floats(admin_client):
     body = admin_client.get("/api/settings").json()["settings"]
     assert body["diarize_chunk_threshold_sec"]["value"] == 1800.0
     assert body["diarize_chunk_size_sec"]["value"] == 900.0
+
+
+def test_diarize_chunk_enabled_defaults_off_and_round_trips_as_bool(admin_client):
+    body = admin_client.get("/api/settings").json()["settings"]
+    assert body["diarize_chunk_enabled"]["value"] is False
+    assert body["diarize_chunk_enabled"]["type"] == "bool"
+
+    admin_client.put("/api/settings", json={"values": {"diarize_chunk_enabled": True}})
+    body = admin_client.get("/api/settings").json()["settings"]
+    assert body["diarize_chunk_enabled"]["value"] is True
+
+    admin_client.put("/api/settings", json={"values": {"diarize_chunk_enabled": "false"}})
+    body = admin_client.get("/api/settings").json()["settings"]
+    assert body["diarize_chunk_enabled"]["value"] is False
 
 
 def test_transcribe_api_key_is_masked_like_every_other_secret(admin_client, isolated_settings):

@@ -391,7 +391,47 @@ class TestDiarizeAndTranscribe:
 
 class TestDiarizeStageChunkingDecision:
     @pytest.mark.asyncio
-    async def test_a_long_recording_goes_through_chunking(self, seeded, initialised_db, monkeypatch):
+    async def test_a_long_recording_skips_chunking_when_disabled_by_default(
+        self, seeded, initialised_db, monkeypatch
+    ):
+        """Chunking is opt-in (off by default): a recording past the threshold
+        must stay a single diarization request unless diarize_chunk_enabled is
+        explicitly turned on."""
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "100")
+        monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
+        from app.config import reset_settings_cache
+        reset_settings_cache()
+
+        _meeting(seeded, audio_path="/tmp/does-not-need-to-exist.wav", duration_sec=200.0)
+
+        chunked_called = False
+        diarize_file_called = False
+
+        async def fake_chunked(*a, **kw):
+            nonlocal chunked_called
+            chunked_called = True
+            return {"segments": [], "speakers": [], "num_speakers": 0}, 0
+
+        async def fake_diarize_file(ctx, path, *, model, duration_sec=None, progress_window=(0.0, 1.0)):
+            nonlocal diarize_file_called
+            diarize_file_called = True
+            return {"segments": [{"id": 0, "speaker": "SPEAKER_00", "start": 0, "end": 1, "text": "hi"}],
+                    "speakers": [{"id": "SPEAKER_00"}], "num_speakers": 1}, 0
+
+        monkeypatch.setattr(pipeline_mod, "_diarize_in_chunks", fake_chunked)
+        monkeypatch.setattr("app.services.diarize.diarize_file", fake_diarize_file)
+
+        ctx = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
+        await pipeline_mod._diarize_stage(ctx, 1, force=True)
+
+        assert chunked_called is False
+        assert diarize_file_called is True
+
+    @pytest.mark.asyncio
+    async def test_a_long_recording_goes_through_chunking_when_enabled(
+        self, seeded, initialised_db, monkeypatch
+    ):
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_ENABLED", "true")
         monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "100")
         monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
         from app.config import reset_settings_cache
@@ -413,7 +453,40 @@ class TestDiarizeStageChunkingDecision:
         assert "chunk_seconds" in called_with
 
     @pytest.mark.asyncio
+    async def test_db_override_enables_chunking_at_runtime(
+        self, seeded, initialised_db, monkeypatch
+    ):
+        """diarize_chunk_enabled is read via effective(), so flipping it on in
+        app_settings takes effect without touching env vars."""
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "100")
+        monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
+        from app.config import reset_settings_cache
+        reset_settings_cache()
+
+        seeded.execute(
+            "INSERT INTO app_settings (key, value, value_type, is_secret, updated_at) "
+            "VALUES ('diarize_chunk_enabled', 'true', 'bool', 0, ?)",
+            (utcnow(),),
+        )
+        seeded.commit()
+        _meeting(seeded, audio_path="/tmp/does-not-need-to-exist.wav", duration_sec=200.0)
+
+        called_with = {}
+
+        async def fake_chunked(ctx, path, *, model, duration_sec, chunk_seconds):
+            called_with["chunk_seconds"] = chunk_seconds
+            return {"segments": [], "speakers": [], "num_speakers": 0}, 0
+
+        monkeypatch.setattr(pipeline_mod, "_diarize_in_chunks", fake_chunked)
+
+        ctx = _diarize_job_context(seeded, initialised_db, payload={"meeting_id": 1})
+        await pipeline_mod._diarize_stage(ctx, 1, force=True)
+
+        assert "chunk_seconds" in called_with
+
+    @pytest.mark.asyncio
     async def test_a_short_recording_skips_chunking(self, seeded, initialised_db, monkeypatch):
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_ENABLED", "true")
         monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "1000")
         monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
         from app.config import reset_settings_cache
@@ -447,6 +520,7 @@ class TestDiarizeStageChunkingDecision:
         # Fake mode replaces the whole request-to-a-model step -- there is no
         # real output budget to overrun, and every existing test that relies
         # on MMN_DIARIZE_FAKE must keep exercising the single-call path.
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_ENABLED", "true")
         monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "100")
         monkeypatch.setenv("MMN_DIARIZE_FAKE", "true")
         monkeypatch.setenv("MMN_DIARIZE_FAKE_DELAY_SEC", "0.01")
@@ -476,6 +550,7 @@ class TestDiarizeStageChunkingDecision:
         # A long recording that would otherwise chunk must not, once
         # diarize_only is on -- confirmed on meeting 24's full ~59 minute
         # recording, both services handled it in one request each.
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_ENABLED", "true")
         monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "100")
         monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
         monkeypatch.setenv("MMN_DIARIZE_ONLY", "true")
@@ -597,6 +672,7 @@ class TestDiarizeStageChunkingDecision:
         """pyannote.ai's own job handles a recording of any length in one
         call (transcription included) -- same bypass diarize_only already
         gets, checked even earlier."""
+        monkeypatch.setenv("MMN_DIARIZE_CHUNK_ENABLED", "true")
         monkeypatch.setenv("MMN_DIARIZE_CHUNK_THRESHOLD_SEC", "100")
         monkeypatch.setenv("MMN_DIARIZE_FAKE", "false")
         monkeypatch.setenv("MMN_DIARIZATION_BACKEND", "pyannote_ai")

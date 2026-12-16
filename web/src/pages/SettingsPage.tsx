@@ -170,11 +170,19 @@ export function SettingsForm({
     visible?: (draft: Record<string, string>, entries: Record<string, { value?: unknown }>) => boolean;
     /** Greys the field out without hiding it -- for a setting that's saved
      * but unused given another field's current value (e.g. the chunk
-     * settings while "Diarization only" is on), where hiding it would lose
-     * the fact that a value is still sitting there, just not read right now. */
-    disabled?: boolean;
+     * settings while "Diarization only" is on or chunking is off), where
+     * hiding it would lose the fact that a value is still sitting there, just
+     * not read right now. */
+    disabled?:
+      | boolean
+      | ((draft: Record<string, string>, entries: Record<string, { value?: unknown }>) => boolean);
     /** Replaces `hint` while `disabled` is true, explaining why. */
-    disabledHint?: string;
+    disabledHint?:
+      | string
+      | ((
+          draft: Record<string, string>,
+          entries: Record<string, { value?: unknown }>,
+        ) => string | undefined);
   }[];
   modelsPath?: string;
   modelKey?: string;
@@ -251,8 +259,12 @@ export function SettingsForm({
           const value = draft[key] ?? (entry.value ?? '');
           const isModelField = key === modelKey;
           const badgeObj = badge ? badge(String(value)) : null;
-          const fieldDisabled = !isAdmin || !!keyDisabled;
+          const resolvedDisabled =
+            typeof keyDisabled === 'function' ? keyDisabled(draft, entries) : !!keyDisabled;
+          const fieldDisabled = !isAdmin || resolvedDisabled;
           const resolvedHint = typeof hint === 'function' ? hint(draft, entries) : hint;
+          const resolvedDisabledHint =
+            typeof disabledHint === 'function' ? disabledHint(draft, entries) : disabledHint;
           const resolvedOptions = typeof options === 'function' ? options(draft, entries) : options;
 
           return (
@@ -327,8 +339,8 @@ export function SettingsForm({
                 </>
               )}
 
-              {keyDisabled && disabledHint ? (
-                <p className="mt-1 text-xs text-fg-faint">{disabledHint}</p>
+              {resolvedDisabled && resolvedDisabledHint ? (
+                <p className="mt-1 text-xs text-fg-faint">{resolvedDisabledHint}</p>
               ) : (
                 resolvedHint && <p className="mt-1 text-xs text-fg-subtle">{resolvedHint}</p>
               )}
@@ -979,28 +991,47 @@ export function DiarizationSettingsPage() {
                   'Nemotron-Transcribe (27x realtime).',
               },
               {
-                key: 'diarize_chunk_threshold_sec',
-                label: 'Chunk if longer than (seconds)',
-                type: 'number',
+                key: 'diarize_chunk_enabled',
+                label: 'Split long recordings into chunks',
                 hint:
-                  'A recording past this length is split and diarized in pieces so one request ' +
-                  'never risks the model\'s own output budget (see meeting 24: a real ~59 minute ' +
-                  'recording that overran it). 3000 = 50 minutes. For live-stt Nemotron-Transcribe ' +
-                  'use 9000 or more: it windows long recordings itself and matches speakers across ' +
-                  'windows, which chunking here (fresh speaker ids per piece) would pre-empt.',
+                  'Off by default. Turn on only for models with a per-request output limit ' +
+                  '(e.g. vibevoice-cpp-asr, which can truncate past ~50 minutes). Leave off ' +
+                  'for backends that handle long recordings themselves (e.g. live-stt ' +
+                  'Nemotron-Transcribe, which windows audio and matches speakers across seams).',
                 disabled: diarizeOnly,
                 disabledHint:
                   'Unused while "Diarization only" is on -- that path handles any length in one request.',
               },
               {
+                key: 'diarize_chunk_threshold_sec',
+                label: 'Chunk if longer than (seconds)',
+                type: 'number',
+                hint:
+                  'A recording past this length is split and diarized in pieces when chunking ' +
+                  'is turned on above (see meeting 24: a ~59 minute recording that overran ' +
+                  'vibevoice\'s output budget). 3000 = 50 minutes.',
+                disabled: (draft, entries) =>
+                  diarizeOnly ||
+                  String(draft.diarize_chunk_enabled ?? entries.diarize_chunk_enabled?.value) !==
+                    'true',
+                disabledHint: () =>
+                  diarizeOnly
+                    ? 'Unused while "Diarization only" is on -- that path handles any length in one request.'
+                    : 'Unused while "Split long recordings into chunks" is off.',
+              },
+              {
                 key: 'diarize_chunk_size_sec',
                 label: 'Chunk size (seconds)',
                 type: 'number',
-                hint:
-                  'How long each piece is once chunking kicks in. 1500 = 25 minutes; about 7200 ' +
-                  'for live-stt Nemotron-Transcribe.',
-                disabled: diarizeOnly,
-                disabledHint: 'Unused while "Diarization only" is on.',
+                hint: 'How long each piece is once chunking kicks in. 1500 = 25 minutes.',
+                disabled: (draft, entries) =>
+                  diarizeOnly ||
+                  String(draft.diarize_chunk_enabled ?? entries.diarize_chunk_enabled?.value) !==
+                    'true',
+                disabledHint: () =>
+                  diarizeOnly
+                    ? 'Unused while "Diarization only" is on.'
+                    : 'Unused while "Split long recordings into chunks" is off.',
               },
             ]}
           />

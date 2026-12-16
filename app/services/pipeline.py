@@ -138,13 +138,15 @@ async def _diarize_stage(
     because a previous attempt "got this far" would silently produce nothing
     -- see the `rediarize` route, which always passes force=True.
 
-    A recording longer than ``diarize_chunk_threshold_sec`` goes through
-    ``_diarize_in_chunks`` instead of one ``diarize_file`` call -- see that
-    function and diarize.py's ``looks_like_embedded_turns_dump`` for why: the
-    model has an output-token budget, not a duration budget, and meeting 24
-    (a real ~59 minute recording) overran it. Fake mode is checked first and
-    never chunks, since it replaces the whole request-to-a-model step and
-    there's no real budget to overrun.
+    When ``diarize_chunk_enabled`` is turned on (off by default -- no
+    automatic splitting) and a recording is longer than
+    ``diarize_chunk_threshold_sec``, it goes through ``_diarize_in_chunks``
+    instead of one ``diarize_file`` call -- see that function and diarize.py's
+    ``looks_like_embedded_turns_dump`` for why: models like vibevoice-cpp-asr
+    have an output-token budget, not a duration budget, and meeting 24 (a real
+    ~59 minute recording) overran it. Fake mode is checked first and never
+    chunks, since it replaces the whole request-to-a-model step and there's no
+    real budget to overrun.
 
     ``diarize_only`` (a Settings toggle, checked ahead of the chunk-duration
     branch) bypasses chunking entirely too: see ``_diarize_and_transcribe``.
@@ -168,9 +170,10 @@ async def _diarize_stage(
         diarize_only = effective(conn, "diarize_only")
         transcribe_model = effective(conn, "transcribe_model")
         # Runtime-overridable (see config.RUNTIME_KEYS), so read via
-        # effective() here rather than settings.diarize_chunk_*_sec below --
+        # effective() here rather than settings.diarize_chunk_* below --
         # those are only the env-backed fallback effective() itself falls
         # back to when nothing is saved in app_settings.
+        chunk_enabled = effective(conn, "diarize_chunk_enabled")
         chunk_threshold = effective(conn, "diarize_chunk_threshold_sec")
         chunk_size = effective(conn, "diarize_chunk_size_sec")
 
@@ -243,7 +246,7 @@ async def _diarize_stage(
                 transcribe_model=transcribe_model,
                 duration_sec=duration,
             )
-        elif duration and duration > chunk_threshold:
+        elif chunk_enabled and duration and duration > chunk_threshold:
             payload, request_ms = await _diarize_in_chunks(
                 ctx,
                 Path(audio_path),
